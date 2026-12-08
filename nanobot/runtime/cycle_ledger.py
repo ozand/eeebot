@@ -586,6 +586,8 @@ def record_cycle_outcome(
     prompt_fit_rung: str | None = None,
     change_shape: str | None = None,
     main_sha_before: str | None = None,
+    checkpoint_owner_id: str | None = None,
+    checkpoint_mode: str | None = None,
     real_result: dict | None = None,
     llm_error_classification: dict | None = None,
     iterations_used: int | None = None,
@@ -700,6 +702,10 @@ def record_cycle_outcome(
         row["change_shape"] = change_shape
     if main_sha_before:
         row["main_sha_before"] = str(main_sha_before)
+    if checkpoint_owner_id:
+        row["checkpoint_owner_id"] = str(checkpoint_owner_id)
+    if checkpoint_mode in {"checkpointed", "legacy"}:
+        row["checkpoint_mode"] = checkpoint_mode
     if isinstance(real_result, dict) and real_result:
         row["real_result"] = {
             "result_status": real_result.get("result_status"),

@@ -32,6 +32,12 @@ The runtime dashboard reads planner recovery state for visibility only and omits
 
 [[scripts/eeebot_dashboard.py#read_no_plan_recovery]] accepts only the recovery schema and bounded flags/counts from the existing JSON state; labelled source failures and invalid state remain unavailable rather than zero. Existing metrics, health, and HTML presentation use [[scripts/eeebot_dashboard.py#collect_metrics_uncached]] and [[scripts/eeebot_dashboard.py#render_html]]. [[tests/test_dashboard_no_plan_recovery.py]] exercises those GET surfaces using the production collector with unrelated host/state probes stubbed, including omission of private payload fields and no recovery writes. A controlled temporary removal of the collector wiring fails the integration assertions; source bytes are restored afterward. This read-only projection does not add resume or recovery authority; ADR-035 remains Proposed.
 
+## Lost integration-push response is settlement-only
+
+Ambiguous checkpointed pending integration holds before repository preparation.
+
+Exact positive evidence settles only the already-observed remote effect: no merge, push, reset, checkout, restore, or catch-up is performed, and local `main` is left untouched. A completed checkpoint can also be recovered after a crash before phase consumption or owner closure, but only once from the same fresh remote evidence. The positive settlement test and negative startup-hold tests exercise separate contracts. `post_execution` records H1 separately from later smoke-tested H2, so an allowed descendant repair remains distinguishable. Legacy pending rows use an explicit marker; absent provenance is not permission to replay. See [[nanobot/runtime/bridge.py#_reconcile_pending_integration_checkpoint]], [[nanobot/runtime/bridge.py#_prepare_repository_for_cycle]], [[nanobot/runtime/phase_checkpoint.py#verify_completed_remote_integration]], [[tests/test_bridge_late_push_pickup.py#TestFinishPendingPushes#test_exact_pending_integration_reconciles_without_repeating_merge_or_push]], [[tests/test_bridge_late_push_pickup.py#TestFinishPendingPushes#test_completed_checkpoint_reconciles_after_fresh_process_before_consume_and_close]], and [[tests/test_cycle_ledger.py#TestBridgeIntegrationLedgerRows#test_startup_pending_checkpoint_holds_before_repository_preparation]].
+
 ## Spec and decision status
 
 The spec describes product intent, while ADR-035 remains proposed; neither implies host deployment.

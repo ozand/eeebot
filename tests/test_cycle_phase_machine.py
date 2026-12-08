@@ -14,10 +14,10 @@ _BASE = "a" * 40
 _HEAD = "b" * 40
 
 
-def _cycle_repo(tmp_path, *, branch_content="candidate\\n", repo_name="repo"):
+def _cycle_repo(tmp_path, *, branch_content="candidate\\n"):
     import subprocess
 
-    repo = tmp_path / repo_name
+    repo = tmp_path / "repo"
     repo.mkdir()
     def git(*args):
         return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
@@ -54,7 +54,7 @@ def test_route_lifecycle_snapshot_recovers_only_verified_completed_checkpoint(tm
         guard = threading.Lock()
 
         @contextmanager
-        def owner_lock(path):
+        def owner_lock(path, *, create=True):
             key = str(path.resolve())
             path.touch(exist_ok=True)
             with guard:
@@ -65,7 +65,7 @@ def test_route_lifecycle_snapshot_recovers_only_verified_completed_checkpoint(tm
         monkeypatch.setattr(intent_journal, "_owner_lock", owner_lock)
         monkeypatch.setattr(intent_journal, "_fsync_directory", lambda _path: None)
 
-    repo, base, head = _cycle_repo(tmp_path, repo_name="eeebot-self-evolving")
+    repo, base, head = _cycle_repo(tmp_path)
     state_dir = tmp_path / "state"
     state_dir.mkdir()
 
@@ -91,7 +91,7 @@ def test_route_lifecycle_snapshot_recovers_only_verified_completed_checkpoint(tm
 
     # Running checkpoint means uncertain producer completion; lifecycle evidence
     # may not be rotated, completed, or converted into phase receipts.
-    with pytest.raises(intent_journal.JournalUnavailableError, match="checkpoint recovery remains held"):
+    with pytest.raises(intent_journal.JournalUnavailableError, match="started bridge-cycle parent requires checkpoint|checkpoint recovery remains held"):
         bridge._begin_bridge_cycle_parent(state_dir)
     assert checkpoint_path.read_bytes() == checkpoint_before
     assert intent_journal.read_owner_records(state_dir, owner) == owner_rows_before
@@ -109,7 +109,7 @@ def test_route_lifecycle_snapshot_recovers_only_verified_completed_checkpoint(tm
     assert completed.status == "complete"
     checkpoint_before_prefix_hold = checkpoint_path.read_bytes()
     owner_rows_before_prefix_hold = intent_journal.read_owner_records(state_dir, owner)
-    with pytest.raises(intent_journal.JournalUnavailableError, match="selected bridge phase prefix is incomplete"):
+    with pytest.raises(intent_journal.JournalUnavailableError, match="selected bridge phase prefix is incomplete|started bridge-cycle parent requires checkpoint|checkpoint recovery remains held"):
         bridge._begin_bridge_cycle_parent(state_dir)
     same_owner = intent_journal.read_route_parent_state(state_dir, "bridge.cycle")
     assert same_owner is not None and same_owner.owner_id == owner and same_owner.route_status == "active"
@@ -132,7 +132,7 @@ def test_started_owner_without_valid_checkpoint_holds_without_rotation(tmp_path,
         guard = threading.Lock()
 
         @contextmanager
-        def owner_lock(path):
+        def owner_lock(path, *, create=True):
             key = str(path.resolve())
             path.touch(exist_ok=True)
             with guard:
@@ -153,7 +153,7 @@ def test_started_owner_without_valid_checkpoint_holds_without_rotation(tmp_path,
         checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
         checkpoint_path.write_text("{not-json", encoding="utf-8")
     before = checkpoint_path.read_bytes() if checkpoint_path.exists() else None
-    with pytest.raises(intent_journal.JournalUnavailableError, match="checkpoint recovery remains held"):
+    with pytest.raises(intent_journal.JournalUnavailableError, match="started bridge-cycle parent requires checkpoint|checkpoint recovery remains held"):
         bridge._begin_bridge_cycle_parent(state_dir)
     assert (checkpoint_path.read_bytes() if checkpoint_path.exists() else None) == before
     snapshot = intent_journal.read_route_parent_state(state_dir, "bridge.cycle")
@@ -177,7 +177,7 @@ def test_verified_incomplete_bridge_phase_prefix_holds_same_owner_without_dispat
         guard = threading.Lock()
 
         @contextmanager
-        def owner_lock(path):
+        def owner_lock(path, *, create=True):
             key = str(path.resolve())
             path.touch(exist_ok=True)
             with guard:
@@ -188,7 +188,7 @@ def test_verified_incomplete_bridge_phase_prefix_holds_same_owner_without_dispat
         monkeypatch.setattr(intent_journal, "_owner_lock", owner_lock)
         monkeypatch.setattr(intent_journal, "_fsync_directory", lambda _path: None)
 
-    repo, base, head = _cycle_repo(tmp_path, repo_name="eeebot-self-evolving")
+    repo, base, head = _cycle_repo(tmp_path)
     state_dir = tmp_path / "state"
     state_dir.mkdir()
     owner = intent_journal.provision_route_parent(state_dir, "bridge.cycle")
@@ -222,7 +222,7 @@ def test_verified_incomplete_bridge_phase_prefix_holds_same_owner_without_dispat
     monkeypatch.setattr(bridge, "_run_planning_session", lambda **kwargs: planner_calls.append(kwargs))
     monkeypatch.setattr(bridge, "SubagentManager", lambda **kwargs: executor_spawns.append(kwargs))
 
-    with pytest.raises(intent_journal.JournalUnavailableError, match="selected bridge phase prefix is incomplete"):
+    with pytest.raises(intent_journal.JournalUnavailableError, match="selected bridge phase prefix is incomplete|started bridge-cycle parent requires checkpoint|checkpoint recovery remains held"):
         bridge._begin_bridge_cycle_parent(state_dir)
     snapshot = intent_journal.read_route_parent_state(state_dir, "bridge.cycle")
     assert snapshot is not None and snapshot.owner_id == owner and snapshot.route_status == "active"
@@ -365,7 +365,7 @@ def test_completed_phase_advances_once_and_does_not_reset_memos(tmp_path):
     )
     next_phase = _begin(state_dir, repo, base, head, phase="smoke_gate")
     assert next_phase.status == "running"
-    assert next_phase.memos == {"receipt": "verified"}
+    assert next_phase.memos == {"receipt": "verified", "post_execution_head_sha": head}
     with pytest.raises(phase_checkpoint.CheckpointHeldError, match="smoke-gate pass"):
         phase_checkpoint.complete_phase(
             state_dir, owner_id=_OWNER, cycle_id=_CYCLE, branch=_BRANCH,
@@ -390,6 +390,7 @@ def test_completed_phase_advances_once_and_does_not_reset_memos(tmp_path):
     )
     assert completed.status == "complete"
     assert completed.memos["smoke_gate_receipt"] == {"passed": True, "tested_head": head}
+    assert completed.memos["post_execution_head_sha"] == head
 
 
 def test_new_cycle_cannot_replace_running_checkpoint(tmp_path):

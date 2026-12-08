@@ -19,7 +19,7 @@ _RELATIVE_PATH = Path("subagent_bridge") / "phase_checkpoint.json"
 _MAX_FILE_BYTES = 16_384
 _MAX_MEMOS = 16
 _MAX_MEMO_VALUE_BYTES = 128
-_RESERVED_MEMO_KEYS = frozenset({"integration_main_sha", "smoke_gate_receipt"})
+_RESERVED_MEMO_KEYS = frozenset({"integration_main_sha", "smoke_gate_receipt", "post_execution_head_sha"})
 # This increment checkpoints only the selected post-execution path. Expanding
 # phase coverage is an explicit #2180 follow-up; unknown phases fail closed.
 _PHASES = ("post_execution", "smoke_gate", "integration", "reflection")
@@ -87,6 +87,9 @@ def _identity(payload: dict[str, Any]) -> CycleCheckpoint:
             raise CheckpointError("invalid checkpoint memo key")
         if key == "smoke_gate_receipt":
             _validate_smoke_gate_receipt(value)
+        elif key == "post_execution_head_sha":
+            if type(value) is not str or not _SHA_RX.fullmatch(value):
+                raise CheckpointError("invalid post-execution head memo")
         else:
             _validate_memo_value(value)
     return CycleCheckpoint(
@@ -216,49 +219,6 @@ def load_checkpoint(state_dir: Path, *, owner_id: str) -> CycleCheckpoint | None
     return checkpoint
 
 
-def verify_completed_phase(
-    state_dir: Path, *, owner_id: str, cycle_id: str, repo_root: Path,
-) -> CycleCheckpoint:
-    """Revalidate one completed checkpoint before caller-owned receipt recovery.
-
-    This reads checkpoint state only. It never mints phase or journal receipts;
-    callers must separately reconcile the same owner through the intent journal.
-    """
-    checkpoint = load_checkpoint(state_dir, owner_id=owner_id)
-    if checkpoint is None or checkpoint.status != "complete":
-        raise CheckpointHeldError("completed checkpoint is unavailable")
-    if checkpoint.cycle_id != cycle_id:
-        raise CheckpointHeldError("completed checkpoint belongs to a different cycle")
-    branch_head = _git_sha(repo_root, f"refs/heads/{checkpoint.branch}")
-    if branch_head != checkpoint.head_sha.lower():
-        raise CheckpointHeldError("completed checkpoint branch head changed")
-    import subprocess
-
-    ancestry = subprocess.run(
-        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", checkpoint.base_sha.lower(), branch_head],
-        capture_output=True, text=True, timeout=10,
-    )
-    if ancestry.returncode != 0:
-        raise CheckpointHeldError("completed checkpoint base ancestry changed")
-    _verify_clean_phase_tree(repo_root, allow_untracked_pytest_cache=True)
-    if checkpoint.phase == "post_execution":
-        pass
-    elif checkpoint.phase == "smoke_gate":
-        if checkpoint.memos.get("smoke_gate_receipt") != {
-            "passed": True, "tested_head": checkpoint.head_sha.lower(),
-        }:
-            raise CheckpointHeldError("completed smoke-gate receipt is missing or stale")
-    elif checkpoint.phase == "integration":
-        _verify_completed_integration(
-            repo_root, cycle_id=cycle_id, branch=checkpoint.branch,
-            base_sha=checkpoint.base_sha, cycle_head_sha=checkpoint.head_sha,
-            main_sha=checkpoint.memos.get("integration_main_sha"),
-        )
-    else:
-        raise CheckpointHeldError("reflection is owned by its separate timer")
-    return checkpoint
-
-
 def begin_phase(
     state_dir: Path, *, owner_id: str, cycle_id: str, branch: str,
     base_sha: str, head_sha: str, phase: str, repo_root: Path,
@@ -296,6 +256,10 @@ def begin_phase(
         if _PHASES.index(phase) != _PHASES.index(current.phase) + 1:
             raise CheckpointHeldError("phase transition is not the next bounded phase")
         memos = dict(current.memos)
+        if current.phase == "post_execution" and current.status == "complete":
+            if "post_execution_head_sha" in memos:
+                raise CheckpointHeldError("post-execution head was already memoized")
+            memos["post_execution_head_sha"] = current.head_sha.lower()
         if phase == "integration":
             smoke_receipt = memos.get("smoke_gate_receipt")
             if (
@@ -444,6 +408,91 @@ def _verify_committed_phase_tip(
     return actual
 
 
+def verify_completed_phase(
+    state_dir: Path, *, owner_id: str, cycle_id: str, repo_root: Path,
+) -> CycleCheckpoint:
+    """Read back and verify a completed checkpoint without advancing it."""
+    checkpoint = load_checkpoint(state_dir, owner_id=owner_id)
+    if checkpoint is None or checkpoint.status != "complete":
+        raise CheckpointHeldError("checkpoint is not complete")
+    if checkpoint.cycle_id != cycle_id:
+        raise CheckpointHeldError("completed checkpoint cycle identity differs")
+    if checkpoint.phase == "integration":
+        _verify_completed_integration(
+            repo_root, cycle_id=checkpoint.cycle_id, branch=checkpoint.branch,
+            base_sha=checkpoint.base_sha, cycle_head_sha=checkpoint.head_sha,
+            main_sha=checkpoint.memos.get("integration_main_sha"),
+        )
+    elif checkpoint.phase in {"post_execution", "smoke_gate"}:
+        _verify_committed_phase_tip(
+            repo_root, branch=checkpoint.branch, expected_base=checkpoint.base_sha,
+            expected_head=checkpoint.head_sha,
+        )
+    return checkpoint
+
+
+def verify_completed_remote_integration(
+    state_dir: Path, *, owner_id: str, cycle_id: str, main_sha: str,
+    repo_root: Path,
+) -> CycleCheckpoint:
+    """Verify a completed integration against fresh remote evidence.
+
+    A crash can occur after the checkpoint is durably completed but before its
+    phase receipt and owner closure are written. The remote merge is then the
+    settlement evidence; local ``main`` may still be at the recorded base and
+    must not be aligned as part of this read-only verification.
+    """
+    checkpoint = load_checkpoint(state_dir, owner_id=owner_id)
+    if checkpoint is None or checkpoint.status != "complete":
+        raise CheckpointHeldError("checkpoint is not complete")
+    if checkpoint.cycle_id != cycle_id or checkpoint.phase != "integration":
+        raise CheckpointHeldError("completed checkpoint is not the integration phase")
+    recorded_main = checkpoint.memos.get("integration_main_sha")
+    if type(recorded_main) is not str or recorded_main.lower() != main_sha.lower():
+        raise CheckpointHeldError("completed integration does not match fresh remote main")
+    verify_remote_integration(
+        repo_root, cycle_id=checkpoint.cycle_id, branch=checkpoint.branch,
+        base_sha=checkpoint.base_sha, cycle_head_sha=checkpoint.head_sha,
+        main_sha=main_sha,
+    )
+    return checkpoint
+
+
+def complete_remote_integration(
+    state_dir: Path, *, owner_id: str, cycle_id: str, branch: str,
+    base_sha: str, head_sha: str, main_sha: str, repo_root: Path,
+) -> CycleCheckpoint:
+    """Settle a proven remote integration before aligning local ``main``.
+
+    This is a settlement-only boundary for a lost response. It verifies the
+    freshly fetched remote merge and durably completes the running checkpoint
+    without requiring local ``main`` to move first. Callers may align local
+    ``main`` only after this checkpoint write has been read back.
+    """
+    path = _path(state_dir)
+    current = load_checkpoint(state_dir, owner_id=owner_id)
+    if current is None or current.status != "running":
+        raise CheckpointHeldError("no unsettled integration checkpoint exists")
+    if (current.cycle_id, current.branch, current.base_sha, current.head_sha, current.phase) != (
+        cycle_id, branch, base_sha, head_sha, "integration",
+    ):
+        raise CheckpointHeldError("remote integration does not match the durable phase checkpoint")
+    verified_main = verify_remote_integration(
+        repo_root, cycle_id=cycle_id, branch=branch,
+        base_sha=base_sha, cycle_head_sha=head_sha, main_sha=main_sha,
+    )
+    memos = dict(current.memos)
+    if "integration_main_sha" in memos:
+        raise CheckpointHeldError("integration main revision was already memoized")
+    memos["integration_main_sha"] = verified_main
+    completed = CycleCheckpoint(
+        current.cycle_id, current.owner_id, current.branch, current.base_sha,
+        current.head_sha, current.phase, "complete", memos,
+    )
+    _write_checkpoint(path, completed)
+    return completed
+
+
 def complete_phase(
     state_dir: Path, *, owner_id: str, cycle_id: str, branch: str,
     base_sha: str, head_sha: str, phase: str, repo_root: Path,
@@ -526,27 +575,73 @@ def _verify_integration_receipt(
     if branch_sha != cycle_head_sha.lower():
         raise CheckpointHeldError("integration cycle branch head changed")
     actual_main = _git_sha(repo_root, "refs/heads/main")
+    if actual_main != main_sha.lower():
+        raise CheckpointHeldError("integration receipt does not match local main")
     actual_origin = _git_sha(repo_root, "refs/remotes/origin/main")
-    if actual_main != main_sha.lower() or actual_origin != main_sha.lower():
-        raise CheckpointHeldError("integration receipt does not match local and pushed main")
+    if actual_origin != main_sha.lower():
+        raise CheckpointHeldError("integration receipt does not match pushed origin/main")
+    return _verify_merge_identity(
+        repo_root, cycle_id=cycle_id, branch=branch, base_sha=base_sha,
+        cycle_head_sha=cycle_head_sha, main_sha=main_sha,
+    )
+
+
+def verify_remote_integration(
+    repo_root: Path, *, cycle_id: str, branch: str, base_sha: str,
+    cycle_head_sha: str, main_sha: str,
+) -> str:
+    """Verify exact freshly fetched origin/main identity and merge provenance.
+
+    Callers must establish that ``origin/main`` was fetched successfully. This
+    proves the remote commit's exact branch, base, cycle head, and cycle trailer;
+    it does not itself authorize a merge, push, or phase transition.
+    """
+    if type(main_sha) is not str or not _SHA_RX.fullmatch(main_sha):
+        raise CheckpointHeldError("integration main revision is invalid")
+    expected_main = main_sha.lower()
+    actual_origin = _git_sha(repo_root, "refs/remotes/origin/main")
+    if actual_origin != expected_main:
+        raise CheckpointHeldError("integration receipt does not match freshly fetched origin/main")
+    return _verify_merge_identity(
+        repo_root, cycle_id=cycle_id, branch=branch, base_sha=base_sha,
+        cycle_head_sha=cycle_head_sha, main_sha=expected_main,
+    )
+
+
+def _verify_merge_identity(
+    repo_root: Path, *, cycle_id: str, branch: str, base_sha: str,
+    cycle_head_sha: str, main_sha: str,
+) -> str:
+    if type(main_sha) is not str or not _SHA_RX.fullmatch(main_sha):
+        raise CheckpointHeldError("integration main revision is invalid")
+    expected_main = main_sha.lower()
+    branch_sha = _git_sha(repo_root, f"refs/heads/{branch}")
+    if branch_sha != cycle_head_sha.lower():
+        raise CheckpointHeldError("integration cycle branch head changed")
     import subprocess
 
+    ancestry = subprocess.run(
+        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", base_sha.lower(), branch_sha],
+        capture_output=True, text=True, timeout=10,
+    )
+    if ancestry.returncode != 0:
+        raise CheckpointHeldError("checkpoint base is not an ancestor of branch head")
     parents_result = subprocess.run(
-        ["git", "-C", str(repo_root), "show", "-s", "--format=%P", main_sha.lower()],
+        ["git", "-C", str(repo_root), "show", "-s", "--format=%P", expected_main],
         capture_output=True, text=True, timeout=10,
     )
     if parents_result.returncode != 0:
         raise CheckpointHeldError("integration merge evidence unavailable")
     parents = parents_result.stdout.split()
     cycle_id_result = subprocess.run(
-        ["git", "-C", str(repo_root), "show", "-s", "--format=%(trailers:key=Selfevo-Cycle,valueonly)", main_sha.lower()],
+        ["git", "-C", str(repo_root), "show", "-s", "--format=%(trailers:key=Selfevo-Cycle,valueonly)", expected_main],
         capture_output=True, text=True, timeout=10,
     )
     if cycle_id_result.returncode != 0 or cycle_id_result.stdout.strip() != cycle_id:
         raise CheckpointHeldError("integration cycle identity does not match merge receipt")
     if len(parents) != 2 or parents[0] != base_sha.lower() or parents[1] != cycle_head_sha.lower():
         raise CheckpointHeldError("integration merge parents do not match checkpoint revisions")
-    return main_sha.lower()
+    return expected_main
 
 
 def _verify_completed_integration(

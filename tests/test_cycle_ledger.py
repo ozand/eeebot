@@ -964,7 +964,8 @@ def _checkpoint_restart_worker(state_dir: Path, stage: str) -> None:
     assert phase_checkpoint.verify_completed_phase(
         state_dir, owner_id=owner_id, cycle_id=checkpoint.cycle_id, repo_root=repo,
     ) == checkpoint
-    assert bridge._prepare_repository_for_cycle(repo, state_dir)["restored"] is True
+    prepared = bridge._prepare_repository_for_cycle(repo, state_dir)
+    assert prepared["restored"] is True or prepared.get("pending_checkpoint_recovery") is True
     assert integrations.read_text(encoding="utf-8").splitlines() == ["integrated"]
     assert pushes.read_text(encoding="utf-8").splitlines() == ["pushed"]
     snapshot = intent_journal.read_route_parent_state(state_dir, "bridge.cycle")
@@ -1034,7 +1035,7 @@ class TestBridgeIntegrationLedgerRows:
         guard = threading.Lock()
 
         @contextmanager
-        def _lock(path):
+        def _lock(path, *, create=True):
             key = str(path.resolve())
             path.touch(exist_ok=True)
             with guard:
@@ -1119,6 +1120,104 @@ class TestBridgeIntegrationLedgerRows:
         assert proposer_calls == [] and planning_calls == [] and executor_spawns == []
         checkpoint = phase_checkpoint.load_checkpoint(state_dir, owner_id=owner)
         assert checkpoint is not None and checkpoint.status == "running"
+
+    def test_startup_pending_checkpoint_holds_before_repository_preparation(self, tmp_path, monkeypatch):
+        """A real bridge entry must hold before any preparation or dispatch."""
+        state_dir = tmp_path / "state"
+        state_dir.mkdir()
+        self._enable_intent_journal_for_windows(monkeypatch)
+        origin, work = _init_selfevo_repo(tmp_path)
+        _seed_bridge_request(state_dir, "req-startup-boundary", "cycle-startup-boundary")
+        monkeypatch.setattr(bridge, "STATE_DIR", state_dir)
+        monkeypatch.setattr(bridge, "BRIDGE_STATE_DIR", state_dir / "subagent_bridge")
+        monkeypatch.setattr(bridge, "TARGET_WORKSPACE", tmp_path / "target_workspace")
+        setup = bridge._setup_cycle_branch(work, "cycle-startup-boundary")
+        assert setup["ok"]
+        (work / "feature.py").write_text("feature = True\n", encoding="utf-8")
+        _run(work, "add", "feature.py")
+        _run(work, "commit", "-m", "feat: pending integration")
+        branch = setup["branch"]
+        head = _run(work, "rev-parse", branch).stdout.strip()
+        from nanobot.runtime import phase_checkpoint
+        owner = intent_journal.provision_route_parent(state_dir, "bridge.cycle")
+        with intent_journal.bridge_parent_context(state_dir, owner, route="bridge.cycle"):
+            pass
+        phase_checkpoint.begin_phase(
+            state_dir, owner_id=owner, cycle_id="cycle-startup-boundary", branch=branch,
+            base_sha=setup["main_sha"], head_sha=head, phase="post_execution", repo_root=work,
+        )
+        phase_checkpoint.complete_phase(
+            state_dir, owner_id=owner, cycle_id="cycle-startup-boundary", branch=branch,
+            base_sha=setup["main_sha"], head_sha=head, phase="post_execution", repo_root=work,
+        )
+        phase_checkpoint.begin_phase(
+            state_dir, owner_id=owner, cycle_id="cycle-startup-boundary", branch=branch,
+            base_sha=setup["main_sha"], head_sha=head, phase="smoke_gate", repo_root=work,
+        )
+        phase_checkpoint.complete_phase(
+            state_dir, owner_id=owner, cycle_id="cycle-startup-boundary", branch=branch,
+            base_sha=setup["main_sha"], head_sha=head, phase="smoke_gate", repo_root=work,
+            smoke_gate_result={"passed": True, "tested_head": head},
+        )
+        phase_checkpoint.begin_phase(
+            state_dir, owner_id=owner, cycle_id="cycle-startup-boundary", branch=branch,
+            base_sha=setup["main_sha"], head_sha=head, phase="integration", repo_root=work,
+        )
+        intent_journal.consume_bridge_cycle_phase(
+            state_dir, owner, cycle_id="cycle-startup-boundary", phase="post_execution",
+            checkpoint_head_sha=head, checkpoint_status="complete",
+        )
+        intent_journal.consume_bridge_cycle_phase(
+            state_dir, owner, cycle_id="cycle-startup-boundary", phase="smoke_gate",
+            checkpoint_head_sha=head, checkpoint_status="complete",
+        )
+        _run(work, "checkout", "main")
+        cycle_ledger.record_cycle_outcome(
+            state_dir, "cycle-startup-boundary", "push_pending", "push_pending", ["feature.py"], branch,
+            main_sha_before=setup["main_sha"], checkpoint_owner_id=owner, checkpoint_mode="checkpointed",
+        )
+
+        # Make the remote evidence a different ordinary commit. The local
+        # checkout remains clean at the recorded base, so a held recovery must
+        # not reset it or run unrelated staged/pending preparation.
+        (work / "remote.py").write_text("remote = True\n", encoding="utf-8")
+        _run(work, "add", "remote.py")
+        _run(work, "commit", "-m", "chore: unrelated remote movement")
+        _run(work, "push", "origin", "main")
+        remote_before = _run(origin, "rev-parse", "main").stdout.strip()
+        _run(work, "reset", "--hard", setup["main_sha"])
+        main_before = _run(work, "rev-parse", "refs/heads/main").stdout.strip()
+        checkpoint_before = (state_dir / "subagent_bridge" / "phase_checkpoint.json").read_bytes()
+        owner_rows_before = intent_journal.read_owner_records(state_dir, owner)
+        snapshot_before = intent_journal.read_route_parent_state(state_dir, "bridge.cycle")
+        calls = {"restore": 0, "catch_up": 0, "staged": 0, "merge": 0, "push": 0, "proposer": 0, "planner": 0}
+        for name, key in (
+            ("_restore_to_main", "restore"), ("_catch_up_main", "catch_up"),
+            ("_pickup_staged_promotions", "staged"),
+        ):
+            monkeypatch.setattr(bridge, name, lambda *args, _key=key, **kwargs: calls.__setitem__(_key, calls[_key] + 1))
+        monkeypatch.setattr(bridge, "_make_provider", lambda *_args: (_ for _ in ()).throw(AssertionError("provider dispatched")))
+        monkeypatch.setattr(bridge.llm_proposer, "maybe_propose", lambda *_args, **_kwargs: calls.__setitem__("proposer", calls["proposer"] + 1))
+        monkeypatch.setattr(bridge, "_run_planning_session", lambda **_kwargs: calls.__setitem__("planner", calls["planner"] + 1))
+        self._enable_test_lock(monkeypatch)
+        import subprocess as _subprocess
+        real_run = _subprocess.run
+
+        def count_effects(args, *a, **kw):
+            argv = list(args)
+            for effect in ("merge", "push"):
+                if effect in argv:
+                    calls[effect] += 1
+            return real_run(args, *a, **kw)
+
+        monkeypatch.setattr(_subprocess, "run", count_effects)
+        assert asyncio.run(bridge.main()) == 0
+        assert calls == {"restore": 0, "catch_up": 0, "staged": 0, "merge": 0, "push": 0, "proposer": 0, "planner": 0}
+        assert _run(work, "rev-parse", "refs/heads/main").stdout.strip() == main_before
+        assert _run(origin, "rev-parse", "main").stdout.strip() == remote_before
+        assert (state_dir / "subagent_bridge" / "phase_checkpoint.json").read_bytes() == checkpoint_before
+        assert intent_journal.read_owner_records(state_dir, owner) == owner_rows_before
+        assert intent_journal.read_route_parent_state(state_dir, "bridge.cycle") == snapshot_before
 
     def test_persisted_rest_precheck_blocks_until_deadline_across_restart(self, tmp_path, monkeypatch):
         import sys

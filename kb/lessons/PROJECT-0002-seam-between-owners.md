@@ -73,3 +73,19 @@ When a change crosses an ownership boundary, name both sides before shipping:
 
 Give collection errors their own alarm: a test failure still runs the other tests; a
 collection error runs none.
+
+### Recovery tests must include the startup caller
+
+- **verified** — The bridge startup regression used a disposable Git remote, a
+  pending integration with incomplete merge identity, and a real staged curator
+  promotion. It asserted zero merges and pushes, an unchanged remote tip, and
+  retained staging. A test that calls only the pending-push helper does not
+  exercise repository preparation. For recovery changes, test the caller with
+  unrelated work queued that can also move the remote tip.
+- **verified** — The first missing-owner test accidentally wrote a literal
+  `\\n` instead of a JSONL line ending. Recovery held on the torn ledger before
+  reaching the owner check. The corrected fixture kept the row parseable and
+  removed only provenance. For fail-closed tests, keep unrelated prerequisites
+  valid so a hold cannot pass for the wrong reason.
+
+Decision reference: ADR-058, Addendum.
