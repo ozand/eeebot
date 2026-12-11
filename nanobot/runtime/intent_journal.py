@@ -39,7 +39,9 @@ _PARENT_SCHEMA = 3
 _ROUTES = frozenset({"planner", "proposer", "bridge.cycle"})
 _BRIDGE_CYCLE_PHASES = ("post_execution", "smoke_gate", "integration", "reflection")
 _BRIDGE_CYCLE_ID_RX = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
-_BRIDGE_NO_EXECUTION_OUTCOMES = frozenset({"no_plan", "rest", "rest_unchanged"})
+_BRIDGE_NO_EXECUTION_OUTCOMES = frozenset({
+    "no_plan", "rest", "rest_unchanged", "duplicate_suppressed",
+})
 
 
 class JournalUnavailableError(RuntimeError):
@@ -630,6 +632,7 @@ def _settled_route_owners(state_root: Path, route: str) -> set[str]:
             owner_id = _uuid(record["owner_id"], "owner_id")
             if path != _settled_marker_path(state_root, route, owner_id):
                 raise JournalCorruptError("settled parent marker identity differs from path")
+            _verify_settled_route_parent(state_root, route, owner_id)
             owners.add(owner_id)
         except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
             raise JournalUnavailableError("settled parent index is corrupt") from exc

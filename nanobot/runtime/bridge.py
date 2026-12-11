@@ -1187,7 +1187,10 @@ def _integrate_cycle_to_main(
         }
 
     main_sha_after = _sp_int.run(git + ['rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
-    return {'ok': True, 'main_sha_after': main_sha_after, 'reason': None, 'push_attempts': push_attempts}
+    return {
+        'ok': True, 'main_sha_after': main_sha_after, 'reason': None,
+        'push_attempts': push_attempts, 'push_confirmed': True,
+    }
 
 
 def _detect_out_of_band_main(repo_root: 'Path', main_sha_before: str) -> str:
@@ -1373,6 +1376,304 @@ def _cleanup_cycle_branch(repo_root: 'Path', cycle_branch: str) -> bool:
 #: these already present for a cycle_id means that row is done — the next
 #: cycle-start boundary must not write a second resolution for it.
 _LATE_PUSH_RESOLUTIONS = frozenset({'pushed_late', 'superseded', 'abandoned'})
+_MAX_ACTIVE_CYCLE_LEDGER_BYTES = 16 * 1024 * 1024
+
+
+def _parse_strict_cycle_ledger(raw: bytes) -> list[dict]:
+    """Parse the active append-only ledger without turning read errors into emptiness."""
+    if len(raw) > _MAX_ACTIVE_CYCLE_LEDGER_BYTES:
+        raise ValueError('active cycle ledger exceeds the reconciliation size limit')
+    if raw and not raw.endswith(b'\n'):
+        raise ValueError('active cycle ledger has an incomplete tail')
+
+    def strict_object(pairs):
+        row = {}
+        for key, value in pairs:
+            if key in row:
+                raise ValueError('duplicate cycle-ledger object key')
+            row[key] = value
+        return row
+
+    rows = []
+    for line in raw.splitlines():
+        row = json.loads(line, object_pairs_hook=strict_object)
+        if not isinstance(row, dict):
+            raise ValueError('cycle-ledger row is not an object')
+        rows.append(row)
+    return rows
+
+
+def _reconcile_pending_integration_checkpoint(
+    repo_root: 'Path', state_dir: 'Path', *, cycle_id: str, branch: str,
+    base_sha: str, ledger_rows: list[dict],
+) -> tuple[bool, str | None]:
+    """Settle a lost push response only when the active integration is proven remote.
+
+    The return flag means a matching integration checkpoint exists, so callers
+    must not fall through to the legacy late-push retry path even when evidence
+    is incomplete. Success uses existing phase and owner close APIs; this path
+    never performs a merge, push, or local checkout alignment.
+    """
+    from nanobot.runtime import intent_journal, phase_checkpoint
+
+    try:
+        pending_rows = [
+            row for row in ledger_rows
+            if isinstance(row, dict) and row.get('phase') == 'outcome'
+            and row.get('cycle_id') == cycle_id and row.get('outcome') == 'push_pending'
+        ]
+        resolutions = [
+            row for row in ledger_rows
+            if isinstance(row, dict) and row.get('phase') == 'outcome'
+            and row.get('cycle_id') == cycle_id and (
+                row.get('outcome') in _LATE_PUSH_RESOLUTIONS
+                or row.get('outcome') == 'partial' and row.get('reason') == 'service_only'
+            )
+        ]
+        if len(pending_rows) != 1 or resolutions:
+            print(
+                'bridge: integration checkpoint reconciliation held: '
+                f'expected one unresolved push_pending row, found {len(pending_rows)} '
+                f'with {len(resolutions)} resolution(s)'
+            )
+            return True, None
+        pending_row = pending_rows[0]
+        checkpoint_mode = pending_row.get('checkpoint_mode')
+        pending_owner_id = pending_row.get('checkpoint_owner_id')
+        if pending_row.get('branch') != branch or pending_row.get('main_sha_before') != base_sha.lower():
+            print('bridge: integration checkpoint reconciliation held: pending branch/base mismatch')
+            return True, None
+        snapshot = intent_journal.read_route_parent_state(state_dir, 'bridge.cycle')
+        if checkpoint_mode == 'legacy':
+            if pending_owner_id is not None:
+                return True, None
+            if snapshot is not None and snapshot.route_status == 'active' and snapshot.parent_started:
+                # A started owner has independent recovery authority; do not
+                # replay this unowned legacy row through that active lifecycle.
+                return True, None
+            return False, None
+        if checkpoint_mode != 'checkpointed' or snapshot is None:
+            return True, None
+        if pending_owner_id != snapshot.owner_id:
+            return True, None
+        checkpoint = phase_checkpoint.load_checkpoint(state_dir, owner_id=snapshot.owner_id)
+        checkpoint_matches_row = bool(
+            checkpoint is not None and checkpoint.cycle_id == cycle_id
+            and checkpoint.phase == 'integration'
+            and (checkpoint.branch, checkpoint.base_sha) == (branch, base_sha.lower())
+        )
+        if not checkpoint_matches_row and (
+            checkpoint is not None or snapshot.parent_started
+            or snapshot.phase_receipts or snapshot.has_attempt_evidence
+        ):
+            # Existing owner/checkpoint history with no matching integration
+            # identity is uncertain, not evidence for a legacy retry.
+            return True, None
+        if checkpoint_mode != 'legacy' and not checkpoint_matches_row:
+            return True, None
+        if snapshot.route_status == 'active' and snapshot.parent_started:
+            # An incomplete active owner can belong to an unrelated pending
+            # row; never let legacy retry logic run through that ambiguity.
+            if checkpoint_mode == 'legacy' and not checkpoint_matches_row:
+                return True, None
+            if checkpoint is None:
+                return True, None
+            if (
+                checkpoint.status not in {'running', 'complete'}
+                or checkpoint.cycle_id != cycle_id or checkpoint.phase != 'integration'
+                or (checkpoint.branch, checkpoint.base_sha) != (branch, base_sha.lower())
+            ):
+                return True, None
+        elif (
+            checkpoint is None or checkpoint.cycle_id != cycle_id
+            or checkpoint.phase != 'integration' or checkpoint.status != 'complete'
+            or (checkpoint.branch, checkpoint.base_sha) != (branch, base_sha.lower())
+        ):
+            if checkpoint_mode == 'legacy' and not snapshot.parent_started and not snapshot.phase_receipts:
+                return False, None
+            return True, None
+        if checkpoint.status == 'running' and snapshot.route_status != 'active':
+            return True, None
+        phases = ('post_execution', 'smoke_gate', 'integration')
+        phase_rows = [item for item in snapshot.phase_receipts if item[0] == cycle_id]
+        if (
+            not snapshot.parent_started or snapshot.no_execution_receipt is not None
+            or snapshot.active_operation_id is not None or snapshot.has_unresolved_attempts
+            or len(phase_rows) != len(snapshot.phase_receipts)
+            or tuple(item[1] for item in phase_rows) not in (phases[:2], phases)
+        ):
+            return True, None
+        phase_heads = {item[1]: item[2] for item in phase_rows}
+        post_execution_head = phase_heads.get('post_execution')
+        if (
+            phase_heads.get('smoke_gate') != checkpoint.head_sha
+            or not post_execution_head
+            or post_execution_head != checkpoint.memos.get('post_execution_head_sha')
+            or checkpoint.memos.get('smoke_gate_receipt') != {
+                'passed': True, 'tested_head': checkpoint.head_sha.lower(),
+            }
+        ):
+            return True, None
+        observed_phases = tuple(item[1] for item in phase_rows)
+        if checkpoint.status == 'running' and observed_phases != phases[:2]:
+            return True, None
+        if checkpoint.status == 'complete' and (
+            observed_phases != phases
+            and not (snapshot.route_status == 'active' and observed_phases == phases[:2])
+        ):
+            return True, None
+        if any(item[2] not in {post_execution_head, checkpoint.head_sha} for item in phase_rows):
+            return True, None
+
+        import subprocess as _sp_reconcile
+        if post_execution_head != checkpoint.head_sha:
+            descendant = _sp_reconcile.run(
+                _git_cmd(repo_root) + [
+                    'merge-base', '--is-ancestor', post_execution_head, checkpoint.head_sha,
+                ], capture_output=True, text=True, timeout=10,
+            )
+            if descendant.returncode != 0:
+                return True, None
+        run_git = _sp_reconcile.run
+        git = _git_cmd(repo_root)
+        fetched = run_git(
+            git + [
+                'fetch', '--no-tags', 'origin',
+                '+refs/heads/main:refs/remotes/origin/main',
+            ], capture_output=True, text=True, timeout=30,
+        )
+        if fetched.returncode != 0:
+            return True, None
+        remote_main = _safe_rev_parse(repo_root, 'origin/main')
+        if not remote_main:
+            return True, None
+
+        if checkpoint.status == 'running':
+            main_sha = phase_checkpoint.verify_remote_integration(
+                repo_root, cycle_id=cycle_id, branch=branch, base_sha=base_sha,
+                cycle_head_sha=checkpoint.head_sha, main_sha=remote_main,
+            )
+            local_main = _safe_rev_parse(repo_root, 'refs/heads/main')
+            checkout = run_git(
+                git + ['symbolic-ref', '--quiet', '--short', 'HEAD'],
+                capture_output=True, text=True, timeout=10,
+            )
+            status = run_git(
+                git + ['status', '--porcelain', '--untracked-files=all'],
+                capture_output=True, text=True, timeout=10,
+            )
+            if (
+                local_main not in {base_sha.lower(), main_sha}
+                or checkout.returncode != 0 or checkout.stdout.strip() != 'main'
+                or status.returncode != 0 or status.stdout.strip()
+            ):
+                return True, None
+            completed = phase_checkpoint.complete_remote_integration(
+                state_dir, owner_id=snapshot.owner_id, cycle_id=cycle_id,
+                branch=branch, base_sha=base_sha.lower(), head_sha=checkpoint.head_sha,
+                main_sha=main_sha, repo_root=repo_root,
+            )
+            phase_heads['integration'] = completed.head_sha
+        else:
+            completed = phase_checkpoint.verify_completed_remote_integration(
+                state_dir, owner_id=snapshot.owner_id, cycle_id=cycle_id,
+                main_sha=remote_main, repo_root=repo_root,
+            )
+            main_sha = completed.memos.get('integration_main_sha')
+            phase_heads['integration'] = completed.head_sha
+
+        if 'integration' not in {item[1] for item in phase_rows}:
+            intent_journal.consume_bridge_cycle_phase(
+                state_dir, snapshot.owner_id, cycle_id=cycle_id, phase='integration',
+                checkpoint_head_sha=completed.head_sha, checkpoint_status='complete',
+            )
+        if snapshot.route_status == 'active':
+            if not intent_journal.close_route_parent(
+                state_dir, 'bridge.cycle', snapshot.owner_id,
+                cycle_id=cycle_id, required_phase_heads=phase_heads,
+            ):
+                return True, None
+        else:
+            closed = intent_journal.read_route_parent_state(state_dir, 'bridge.cycle')
+            if closed is None or closed.owner_id != snapshot.owner_id or closed.route_status != 'closed':
+                return True, None
+        return True, str(main_sha)
+    except (intent_journal.JournalUnavailableError, phase_checkpoint.CheckpointError, OSError, ValueError, UnicodeError):
+        print('bridge: integration checkpoint reconciliation held: required evidence unavailable or invalid')
+        return True, None
+
+
+def _unresolved_nonlegacy_push_pending(state_dir: 'Path') -> bool:
+    """Return True when startup must settle or hold before any repo-side effects."""
+    from nanobot.runtime import intent_journal, phase_checkpoint
+
+    ledger_dir = Path(state_dir) / 'ledger'
+    if Path(state_dir).is_symlink():
+        return True
+    if not ledger_dir.exists():
+        return False
+    ledger_path = ledger_dir / 'cycles.jsonl'
+    try:
+        if ledger_dir.is_symlink() or ledger_path.is_symlink() or not ledger_path.is_file():
+            return True
+        with ledger_path.open('rb') as ledger_file:
+            raw = ledger_file.read(_MAX_ACTIVE_CYCLE_LEDGER_BYTES + 1)
+        rows = _parse_strict_cycle_ledger(raw)
+    except (OSError, ValueError, UnicodeError):
+        return True
+    pending: dict[str, list[tuple[int, dict]]] = {}
+    resolved: dict[str, list[int]] = {}
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get('phase') != 'outcome':
+            continue
+        cycle_id = str(row.get('cycle_id') or '').strip()
+        if not cycle_id:
+            continue
+        if row.get('outcome') == 'push_pending':
+            pending.setdefault(cycle_id, []).append((index, row))
+        elif row.get('outcome') in _LATE_PUSH_RESOLUTIONS or (
+            row.get('outcome') == 'partial' and row.get('reason') == 'service_only'
+        ):
+            resolved.setdefault(cycle_id, []).append(index)
+    try:
+        snapshot = intent_journal.read_route_parent_state(state_dir, 'bridge.cycle')
+        checkpoint = (
+            phase_checkpoint.load_checkpoint(state_dir, owner_id=snapshot.owner_id)
+            if snapshot is not None else None
+        )
+    except (intent_journal.JournalUnavailableError, phase_checkpoint.CheckpointError, OSError, ValueError):
+        return True
+    for cycle_id, pending_rows in pending.items():
+        resolutions = resolved.get(cycle_id, [])
+        if len(pending_rows) != 1:
+            return True
+        pending_index, row = pending_rows[0]
+        if resolutions:
+            if len(resolutions) != 1 or resolutions[0] < pending_index:
+                return True
+            continue
+        mode = row.get('checkpoint_mode')
+        owner_id = row.get('checkpoint_owner_id')
+        if mode not in {'legacy', 'checkpointed'}:
+            return True
+        if mode == 'legacy':
+            if snapshot is not None and (
+                snapshot.parent_started or snapshot.phase_receipts or snapshot.has_attempt_evidence
+            ):
+                return True
+            continue
+        if mode == 'checkpointed' and (
+            snapshot is None or snapshot.route_status != 'active' or not snapshot.parent_started
+            or owner_id != snapshot.owner_id or checkpoint is None
+            or checkpoint.status not in {'running', 'complete'}
+            or checkpoint.cycle_id != cycle_id or checkpoint.phase != 'integration'
+            or (checkpoint.branch, checkpoint.base_sha) != (
+                row.get('branch'), str(row.get('main_sha_before') or '').lower(),
+            )
+        ):
+            return True
+        return True
+    return False
 
 
 def _delivery_from_changed_files(files_changed: object) -> tuple[bool, str]:
@@ -1421,12 +1722,32 @@ def _finish_pending_pushes(repo_root: 'Path', state_dir: 'Path') -> int:
     import subprocess as _sp_late
 
     try:
-        from nanobot.runtime.cycle_ledger import read_events, record_cycle_outcome
+        from nanobot.runtime.cycle_ledger import record_cycle_outcome
     except Exception as _e:
         print(f'bridge: late-push pickup: import failed ({_e}); skipping')
         return 0
     try:
-        rows = read_events(state_dir)
+        ledger_dir = Path(state_dir) / 'ledger'
+        ledger_path = ledger_dir / 'cycles.jsonl'
+        if not ledger_dir.exists():
+            return 0
+        if ledger_dir.is_symlink() or ledger_path.is_symlink() or not ledger_path.is_file():
+            print('bridge: late-push pickup held: active cycle ledger unavailable')
+            return 0
+        try:
+            with ledger_path.open('rb') as ledger_file:
+                raw_ledger = ledger_file.read(_MAX_ACTIVE_CYCLE_LEDGER_BYTES + 1)
+        except OSError:
+            print('bridge: late-push pickup held: active cycle ledger unavailable')
+            return 0
+        if len(raw_ledger) > _MAX_ACTIVE_CYCLE_LEDGER_BYTES:
+            print('bridge: late-push pickup held: active cycle ledger exceeds size limit')
+            return 0
+        if raw_ledger and not raw_ledger.endswith(b'\n'):
+            print('bridge: late-push pickup held: active cycle ledger has incomplete tail')
+            return 0
+
+        rows = _parse_strict_cycle_ledger(raw_ledger)
         pending_by_cycle: dict[str, dict] = {}
         resolved_cycles: set[str] = set()
         for row in rows:
@@ -1476,6 +1797,48 @@ def _finish_pending_pushes(repo_root: 'Path', state_dir: 'Path') -> int:
             if not branch:
                 # A push_pending row with no branch name is not something this
                 # boundary can act on either way — skip rather than guess.
+                continue
+
+            checkpoint_match, reconciled_sha = _reconcile_pending_integration_checkpoint(
+                repo_root, state_dir, cycle_id=cycle_id, branch=branch,
+                base_sha=main_sha_before, ledger_rows=rows,
+            )
+            if checkpoint_match:
+                if reconciled_sha is None:
+                    # Never fall through to legacy merge/push or abandonment
+                    # while matching integration evidence remains uncertain.
+                    continue
+                main_sha_after = reconciled_sha
+                if delivered:
+                    late_outcome, late_reason = 'pushed_late', None
+                elif delivery_state == 'known':
+                    late_outcome, late_reason = 'partial', 'service_only'
+                else:
+                    late_outcome, late_reason = 'pushed_late', 'delivery_unknown'
+                _v, _vr = _derive_cycle_verdict(late_outcome, late_reason)
+                if delivery_state == 'unknown':
+                    _v, _vr = 'inconclusive', 'delivery_unknown'
+                record_cycle_outcome(
+                    state_dir, cycle_id, late_outcome, late_reason, files_changed, branch,
+                    verdict=_v, verdict_reason=_vr, delivered=delivered,
+                    delivery_state=delivery_state,
+                )
+                try:
+                    from nanobot.runtime import open_increment as _open_increment_reconciled
+                    _pending_cleared = _open_increment_reconciled.clear_pending_on_integration(
+                        state_dir, cycle_id,
+                    )
+                except Exception:
+                    _pending_cleared = False
+                if _pending_cleared:
+                    _cleanup_cycle_branch(repo_root, branch)
+                else:
+                    print(f'bridge: reconciled late push: pending-clear save failed for {branch}; branch kept')
+                print(
+                    f'bridge: reconciled late push: {branch} (cycle {cycle_id}) '
+                    f'verified at {main_sha_after}; no merge/push repeated'
+                )
+                resolved_count += 1
                 continue
 
             branch_ref = _sp_late.run(
@@ -3325,6 +3688,197 @@ def _parse_planner_final_response(raw_result: str) -> tuple[dict[str, Any] | Non
     return parsed, "fenced", "prose_prefix" if prefix.strip() else None, None
 
 
+def _begin_bridge_cycle_parent(state_dir: 'Path') -> str:
+    """Close only verified prior bridge work, then open a fresh owner."""
+    from nanobot.runtime import intent_journal
+
+    snapshot = intent_journal.read_route_parent_state(state_dir, "bridge.cycle")
+    if snapshot is not None and snapshot.route_status == "active":
+        if snapshot.parent_status != "active" or snapshot.parent_consumed:
+            raise intent_journal.JournalCorruptError("active bridge-cycle route has inconsistent parent state")
+        if snapshot.active_operation_id is not None or snapshot.has_unresolved_attempts:
+            raise intent_journal.JournalUnavailableError(
+                "bridge-cycle owner has unresolved operation attempts; holding before dispatch",
+            )
+        if snapshot.has_attempt_evidence:
+            raise intent_journal.JournalUnavailableError(
+                "bridge-cycle operation history requires its owner-specific recovery contract",
+            )
+        if snapshot.no_execution_receipt is not None:
+            cycle_id, outcome = snapshot.no_execution_receipt
+            if not snapshot.parent_started:
+                raise intent_journal.JournalCorruptError("no-execution receipt belongs to an unstarted parent")
+            if not intent_journal.close_route_parent(
+                state_dir, "bridge.cycle", snapshot.owner_id,
+                no_execution_cycle_id=cycle_id, no_execution_outcome=outcome,
+            ):
+                raise intent_journal.JournalUnavailableError("no-execution parent close could not be verified")
+        elif snapshot.phase_receipts or snapshot.parent_started:
+            _recover_completed_bridge_phase_prefix(state_dir, snapshot)
+
+        closed = intent_journal.read_route_parent_state(state_dir, "bridge.cycle")
+        if closed is None or closed.owner_id != snapshot.owner_id or closed.route_status != "closed":
+            raise intent_journal.JournalUnavailableError("prior bridge-cycle owner closure readback failed")
+
+    with intent_journal.bridge_cycle_parent_context(state_dir) as owner_id:
+        return owner_id
+
+
+
+def _recover_completed_bridge_phase_prefix(state_dir: 'Path', snapshot) -> None:
+    """Reconcile a completed checkpoint prefix; never infer task settlement or retry."""
+    from nanobot.runtime import intent_journal, phase_checkpoint
+
+    try:
+        if not snapshot.parent_started or snapshot.no_execution_receipt is not None:
+            raise intent_journal.JournalCorruptError("bridge-cycle phase recovery lifecycle is inconsistent")
+        if snapshot.active_operation_id is not None or snapshot.has_attempt_evidence or snapshot.has_unresolved_attempts:
+            raise intent_journal.JournalUnavailableError("bridge-cycle phase recovery has attempt evidence")
+        checkpoint = phase_checkpoint.verify_completed_phase(
+            state_dir, owner_id=snapshot.owner_id,
+            cycle_id=(snapshot.phase_receipts[-1][0] if snapshot.phase_receipts else _checkpoint_cycle_id(state_dir, snapshot.owner_id)),
+            repo_root=Path(state_dir).parent / 'eeebot-self-evolving',
+        )
+        phases = ("post_execution", "smoke_gate", "integration")
+        if checkpoint.phase != "integration":
+            raise intent_journal.JournalUnavailableError(
+                "selected bridge phase prefix is incomplete; hold same owner without new dispatch",
+            )
+        if checkpoint.phase not in phases:
+            raise intent_journal.JournalUnavailableError("reflection or unknown phase is not bridge-cycle recoverable")
+        cycle_receipts = [item for item in snapshot.phase_receipts if item[0] == checkpoint.cycle_id]
+        if len(cycle_receipts) != len(snapshot.phase_receipts):
+            raise intent_journal.JournalUnavailableError("bridge-cycle owner contains receipts for a different cycle")
+        observed_phases = [phase for _cycle, phase, _head in cycle_receipts]
+        expected_previous = list(phases[:phases.index(checkpoint.phase)])
+        if observed_phases not in (expected_previous, expected_previous + [checkpoint.phase]):
+            raise intent_journal.JournalUnavailableError("bridge-cycle receipts do not match a completed phase prefix")
+        phase_heads = {phase: head for _cycle, phase, head in cycle_receipts}
+        if checkpoint.phase in phase_heads:
+            if phase_heads[checkpoint.phase] != checkpoint.head_sha:
+                raise intent_journal.JournalUnavailableError("checkpoint head differs from its consumed phase receipt")
+        else:
+            intent_journal.consume_bridge_cycle_phase(
+                state_dir, snapshot.owner_id, cycle_id=checkpoint.cycle_id,
+                phase=checkpoint.phase, checkpoint_head_sha=checkpoint.head_sha,
+                checkpoint_status="complete",
+            )
+            phase_heads[checkpoint.phase] = checkpoint.head_sha
+        if not intent_journal.close_route_parent(
+            state_dir, "bridge.cycle", snapshot.owner_id, cycle_id=checkpoint.cycle_id,
+            required_phase_heads={phase: phase_heads[phase] for phase in phases if phase in phase_heads},
+        ):
+            raise intent_journal.JournalUnavailableError("verified bridge-cycle phase prefix close failed")
+    except phase_checkpoint.CheckpointError as exc:
+        raise intent_journal.JournalUnavailableError(
+            f"bridge-cycle checkpoint recovery remains held ({type(exc).__name__})",
+        ) from exc
+
+
+def _checkpoint_cycle_id(state_dir: 'Path', owner_id: str) -> str:
+    from nanobot.runtime import phase_checkpoint
+
+    checkpoint = phase_checkpoint.load_checkpoint(state_dir, owner_id=owner_id)
+    if checkpoint is None:
+        raise phase_checkpoint.CheckpointHeldError("bridge-cycle checkpoint is missing")
+    return checkpoint.cycle_id
+
+
+
+def _close_bridge_no_execution(
+    state_dir: 'Path', owner_id: str, cycle_id: str, outcome: str,
+) -> None:
+    """Record and close one explicit bridge terminal with no executor phase."""
+    from nanobot.runtime import intent_journal
+
+    intent_journal.consume_bridge_cycle_no_execution(
+        state_dir, owner_id, cycle_id=cycle_id, outcome=outcome,
+    )
+    if not intent_journal.close_route_parent(
+        state_dir, "bridge.cycle", owner_id,
+        no_execution_cycle_id=cycle_id, no_execution_outcome=outcome,
+    ):
+        raise intent_journal.JournalUnavailableError(
+            "bridge no-execution parent close was not verified",
+        )
+
+
+def _close_bridge_duplicate_suppressed(
+    state_dir: 'Path', owner_id: str, cycle_id: str,
+) -> None:
+    """Close an empty bridge owner after a conclusively detected duplicate."""
+    _close_bridge_no_execution(
+        state_dir, owner_id, cycle_id, "duplicate_suppressed",
+    )
+
+
+def _begin_bridge_checkpoint_phase(
+    state_dir: 'Path', owner_id: str, *, cycle_id: str, branch: str,
+    base_sha: str, head_sha: str, phase: str, repo_root: 'Path',
+) -> None:
+    from nanobot.runtime import phase_checkpoint
+
+    phase_checkpoint.begin_phase(
+        state_dir, owner_id=owner_id, cycle_id=cycle_id, branch=branch,
+        base_sha=base_sha, head_sha=head_sha, phase=phase, repo_root=repo_root,
+    )
+
+
+def _begin_bridge_post_execution_checkpoint(
+    state_dir: 'Path', owner_id: str, *, cycle_id: str, branch: str,
+    integration_base_sha: str, repo_root: 'Path',
+) -> str:
+    """Admit post-execution work against the verified retained cycle tip."""
+    from nanobot.runtime import phase_checkpoint
+
+    retained_tip = phase_checkpoint.verified_local_branch_tip(
+        repo_root, branch=branch, expected_base=integration_base_sha,
+    )
+    _begin_bridge_checkpoint_phase(
+        state_dir, owner_id, cycle_id=cycle_id, branch=branch,
+        base_sha=integration_base_sha, head_sha=retained_tip,
+        phase='post_execution', repo_root=repo_root,
+    )
+    return retained_tip
+
+
+def _complete_bridge_checkpoint_phase(
+    state_dir: 'Path', owner_id: str, *, cycle_id: str, branch: str,
+    base_sha: str, head_sha: str, phase: str, repo_root: 'Path',
+    smoke_gate_result: dict | None = None,
+    integration_receipt: dict | None = None,
+) -> str:
+    from nanobot.runtime import intent_journal, phase_checkpoint
+
+    completed = phase_checkpoint.complete_phase(
+        state_dir, owner_id=owner_id, cycle_id=cycle_id, branch=branch,
+        base_sha=base_sha, head_sha=head_sha, phase=phase, repo_root=repo_root,
+        smoke_gate_result=smoke_gate_result, integration_receipt=integration_receipt,
+    )
+    if completed.status != 'complete':
+        raise phase_checkpoint.CheckpointHeldError("phase completion readback is not complete")
+    intent_journal.consume_bridge_cycle_phase(
+        state_dir, owner_id, cycle_id=cycle_id, phase=phase,
+        checkpoint_head_sha=completed.head_sha, checkpoint_status='complete',
+    )
+    return completed.head_sha
+
+
+def _close_bridge_phase_prefix(
+    state_dir: 'Path', owner_id: str, cycle_id: str,
+    phase_heads: dict[str, str],
+) -> None:
+    from nanobot.runtime import intent_journal
+
+    if not intent_journal.close_route_parent(
+        state_dir, 'bridge.cycle', owner_id, cycle_id=cycle_id,
+        required_phase_heads=phase_heads,
+    ):
+        raise intent_journal.JournalUnavailableError(
+            "bridge-cycle selected phase prefix close was not verified",
+        )
+
+
 async def _run_planning_session(
     *, provider, bus, config, model: str, state_dir: 'Path', selfevo_repo: 'Path',
     denied_paths: set, cycle_id: str, wall_deadline: float | None = None,
@@ -3406,7 +3960,10 @@ async def _run_planning_session_inner(
         )
         planner_rest.record_held_tick(state_dir, cycle_id)
         print(f'planning-session: rest_unchanged ({_rest_reason})')
-        return {'ran': False, 'iterations_used': None, 'iterations_planned': None, 'tampered_files': [], 'plan': None}
+        return {
+            'ran': False, 'iterations_used': None, 'iterations_planned': None,
+            'tampered_files': [], 'plan': None, 'terminal_outcome': 'rest_unchanged',
+        }
 
     _task_writing_read = False
     _task_writing_source = ""
@@ -3798,7 +4355,10 @@ async def _run_planning_session_inner(
         no_plan_recovery.record_outcome(state_dir, cycle_id, 'no_plan')
         planner_rest.record_non_rest_outcome(state_dir, cycle_id, 'no_plan')
         print(f'planning-session: no_plan ({reason})')
-        return {'ran': True, 'iterations_used': iterations_used, 'iterations_planned': None, 'tampered_files': [], 'plan': None}
+        return {
+            'ran': True, 'iterations_used': iterations_used, 'iterations_planned': None,
+            'tampered_files': [], 'plan': None, 'terminal_outcome': 'no_plan',
+        }
     # #1903/#1925: keep the role's no-wrapping instruction, but accept one
     # terminal fenced object as a recorded format violation (never extract a
     # JSON example from reasoning prose).
@@ -3900,7 +4460,10 @@ async def _run_planning_session_inner(
         # families -- only planner_rest.record_rest tracks its own streak.
         planner_rest.record_rest(state_dir, cycle_id, _wake_condition, _deadline, selfevo_repo)
         print(f'planning-session: rest (waiting for {_wake_condition.kind}:{_wake_condition.ref} until {_deadline})')
-        return {'ran': True, 'iterations_used': iterations_used, 'iterations_planned': None, 'tampered_files': [], 'plan': None}
+        return {
+            'ran': True, 'iterations_used': iterations_used, 'iterations_planned': None,
+            'tampered_files': [], 'plan': None, 'terminal_outcome': 'rest',
+        }
 
     # D11 (#1903 planning-cost measurement, architect resolution
     # 2026-09-26): `keep` + `plan_action: confirm` (the default whenever
@@ -4206,21 +4769,52 @@ def _prepare_repository_for_cycle(repo_root: 'Path', state_dir: 'Path') -> dict:
     every started cycle -- one the harness pre-check did not hold -- not
     only when a request happens to be queued.
 
-    Order is load-bearing: :func:`_restore_to_main` FIRST (a stray branch or
-    dirty tree left by a prior cycle must be cleaned before anything reads
-    or writes this checkout), THEN staged-promotions pickup and
-    pending-push completion. Both of those copy FROM ``state_dir`` INTO the
-    checkout and commit+push in one call, so neither ever leaves an
-    uncommitted intermediate a LATER ``_restore_to_main`` could wipe -- the
+    Order is load-bearing: an exact pending checkpoint integration is first
+    settled or held before any operation that can move/push ``main``. Otherwise
+    :func:`_restore_to_main` runs FIRST (a stray branch or dirty tree left by a
+    prior cycle must be cleaned before anything reads or writes this checkout),
+    THEN staged-promotions pickup and legacy pending-push completion. Both copy
+    FROM ``state_dir`` INTO the checkout and commit+push in one call, so neither
+    leaves an uncommitted intermediate a LATER ``_restore_to_main`` could wipe -- the
     "curator outputs reset by the bridge" defect class this ordering keeps
     closed (see ``tests/test_agent_chooses.py::test_repo_preparation_preserves_staged_and_pending``).
 
     Returns ``{"restored": bool | str, "staged_promoted": int,
-    "pending_pushed": int}``. Never raises -- every piece here was already
-    fail-open at its own former call site.
+    "pending_pushed": int, "pending_checkpoint_recovery": bool}``. Never raises;
+    every piece here was already fail-open at its own former call site.
     """
-    result = {'restored': True, 'staged_promoted': 0, 'pending_pushed': 0}
+    result = {'restored': True, 'staged_promoted': 0, 'pending_pushed': 0, 'pending_checkpoint_recovery': False}
     if not Path(repo_root).is_dir():
+        return result
+    result['pending_checkpoint_recovery'] = False
+    try:
+        result['pending_checkpoint_recovery'] = _unresolved_nonlegacy_push_pending(state_dir)
+    except Exception:
+        result['pending_checkpoint_recovery'] = True
+    if result['pending_checkpoint_recovery']:
+        # Do not let restore/catch-up, staged pickup, or other pushes move the
+        # freshly fetched remote tip before exact settlement. This recovery
+        # boundary requires the ordinary clean-main precondition; otherwise it
+        # holds without trying to repair the checkout first.
+        import subprocess as _sp_recover_prep
+        git = _git_cmd(repo_root)
+        branch = _sp_recover_prep.run(
+            git + ['symbolic-ref', '--quiet', '--short', 'HEAD'],
+            capture_output=True, text=True, timeout=10,
+        )
+        status = _sp_recover_prep.run(
+            git + ['status', '--porcelain', '--untracked-files=all'],
+            capture_output=True, text=True, timeout=10,
+        )
+        if (
+            branch.returncode == 0 and branch.stdout.strip() == 'main'
+            and status.returncode == 0 and not status.stdout.strip()
+        ):
+            try:
+                result['pending_pushed'] = _finish_pending_pushes(repo_root, state_dir)
+            except Exception:
+                pass
+        result['restored'] = 'pending checkpoint recovery handled or held before repository preparation'
         return result
     try:
         result['restored'] = _restore_to_main(repo_root, state_dir)
@@ -4234,6 +4828,10 @@ def _prepare_repository_for_cycle(repo_root: 'Path', state_dir: 'Path') -> dict:
         result['pending_pushed'] = _finish_pending_pushes(repo_root, state_dir)
     except Exception:
         pass
+    try:
+        result['pending_checkpoint_recovery'] = _unresolved_nonlegacy_push_pending(state_dir)
+    except Exception:
+        result['pending_checkpoint_recovery'] = True
     return result
 
 
@@ -4327,6 +4925,22 @@ async def _main_impl_body():
     _bridge_wall_deadline = bridge_wall_deadline(_BRIDGE_PROCESS_START_MONO)
 
     _planning_cycle_id = f'cycle-{uuid.uuid4().hex[:12]}'
+
+    # D9 (ADR-035 Test Contract): stopped state must return before stale-attempt
+    # recovery as well as rest bookkeeping, repository preparation, or owner
+    # admission. Kill recovery writes open-increment state; defer it until the
+    # operator resumes so a stopped no-op preserves recovery evidence exactly.
+    try:
+        from nanobot.runtime import no_plan_recovery as _no_plan_recovery_gate
+
+        if _no_plan_recovery_gate.load_state(STATE_DIR).stopped:
+            print(
+                'bridge: planner stopped (6 consecutive planner-family no_plan outcomes) -- '
+                'no session until the operator resumes manually'
+            )
+            return 0
+    except Exception:
+        pass
 
     # D2 (ADR-035 Test Contract, #1942 B2): a running-attempt registration
     # with no terminal outcome by the time THIS cycle starts means the
@@ -4439,6 +5053,20 @@ async def _main_impl_body():
             iterations_used=None, iterations_planned=None, reason=_precheck_reason,
         )
         _planner_rest_toplevel.record_held_tick(STATE_DIR, '')
+        from nanobot.runtime import intent_journal as _bridge_intent_journal
+        try:
+            _bridge_cycle_owner_id = _begin_bridge_cycle_parent(STATE_DIR)
+        except _bridge_intent_journal.JournalUnavailableError as exc:
+            append_event(STATE_DIR, {
+                'phase': 'bridge_cycle_intent_held', 'cycle_id': _planning_cycle_id,
+                'reason': type(exc).__name__,
+            })
+            print(f'bridge: rest terminal held ({type(exc).__name__})')
+            return 0
+        _close_bridge_no_execution(
+            STATE_DIR, _bridge_cycle_owner_id, _planning_cycle_id,
+            'rest_unchanged',
+        )
         print(f'bridge: rest pre-check held ({_precheck_reason}); no session, no repository preparation')
         return 0
 
@@ -4473,6 +5101,9 @@ async def _main_impl_body():
     # nothing here should be marked handled; the next invocation's own
     # pre-check/prep retries the same repair against the same queue.
     _prep_result = _prepare_repository_for_cycle(_selfevo_repo_toplevel, STATE_DIR)
+    if _prep_result.get('pending_checkpoint_recovery'):
+        print('bridge: pending checkpoint recovery settled or held; no new cycle dispatched this invocation')
+        return 0
     if _prep_result['restored'] is not True:
         _prep_fail_reason = 'head_on_main_precondition_failed'
         if isinstance(_prep_result['restored'], str):
@@ -4487,6 +5118,21 @@ async def _main_impl_body():
             'reason': _prep_fail_reason,
         })
         return 0
+
+    # Start the bridge-cycle parent after existing preflight holds but before
+    # proposer/planner activity. Started-empty owner recovery remains held until
+    # the reviewed lifecycle reader and exact-revision checks are available.
+    from nanobot.runtime import intent_journal as _bridge_intent_journal
+    try:
+        _bridge_cycle_owner_id = _begin_bridge_cycle_parent(STATE_DIR)
+    except _bridge_intent_journal.JournalUnavailableError as exc:
+        append_event(STATE_DIR, {
+            'phase': 'bridge_cycle_intent_held', 'cycle_id': _planning_cycle_id,
+            'reason': type(exc).__name__,
+        })
+        print(f'bridge: cycle owner held ({type(exc).__name__}); aborting before proposer')
+        return 0
+    _bridge_cycle_phase_heads: dict[str, str] = {}
 
     # ADR-035 rest amendment's drain rule (#1942): every queued proposer
     # request is marked superseded so the old rotation path below never
@@ -4522,29 +5168,10 @@ async def _main_impl_body():
     # 2026-09-26): the stale-attempt recovery check (D2) that used to
     # live here has MOVED to before both pre-checks above -- see the
     # comment there for why. `_planning_cycle_id` moved with it.
+    # D9 (ADR-035 Test Contract, external review finding #9): stopped state
+    # was checked before stale recovery and all cycle-start bookkeeping above.
     provider = _make_provider(config)
     bus = MessageBus()
-
-    # D9 (ADR-035 Test Contract, external review finding #9): a `stopped`
-    # no_plan_recovery state blocks session start until the operator
-    # resumes manually (no_plan_recovery.resume) -- recording the state
-    # alone, as before, is the "unobservable guard" class; it must
-    # actually gate something. Placed here, not inside
-    # _run_planning_session, for the same reason as the kill-check above
-    # -- every _main_impl-level test in this file stubs that function
-    # wholesale, and this gate must still run.
-    try:
-        from nanobot.runtime import no_plan_recovery as _no_plan_recovery_gate
-
-        if _no_plan_recovery_gate.load_state(STATE_DIR).stopped:
-            print(
-                'bridge: planner stopped (6 consecutive planner-family no_plan outcomes) -- '
-                'no session until the operator resumes manually'
-            )
-            return 0
-    except Exception:
-        pass
-
     _planner_model = resolve_model('executor', config_fallback=config.tools.subagent.model)
     _planning_denied_paths = {(STATE_DIR / rel).resolve() for rel in _FITNESS_SIDECARS}
     try:
@@ -4564,6 +5191,12 @@ async def _main_impl_body():
 
     _plan = _planning_result.get('plan')
     if not _plan:
+        _terminal_outcome = _planning_result.get('terminal_outcome')
+        if _terminal_outcome in {'no_plan', 'rest', 'rest_unchanged'}:
+            _close_bridge_no_execution(
+                STATE_DIR, _bridge_cycle_owner_id, _planning_cycle_id,
+                _terminal_outcome,
+            )
         # Rule 1: "no plan is a recorded outcome, never an assignment" -- no
         # fallback lane, no rotation pickup. _run_planning_session already
         # journalled why (no_plan/malformed/refused/rest/rest_unchanged).
@@ -4787,6 +5420,9 @@ async def _main_impl_body():
             and _tag_pending.get('resumed_by') == _tag_provenance.get('deciding_cycle_id')
         )
         if _cycle_tag_exists(_selfevo_repo_check, _cycle_success_tag):
+            _close_bridge_duplicate_suppressed(
+                STATE_DIR, _bridge_cycle_owner_id, _cycle_id,
+            )
             print(f'bridge: cycle {_cycle_id} already tagged {_cycle_success_tag}; skipping subagent spawn')
             if _tag_conflict_continuation:
                 from nanobot.runtime.cycle_ledger import append_event as _append_cycle_event
@@ -4869,6 +5505,9 @@ async def _main_impl_body():
                 _dup_check_title, STATE_DIR, target_path=_target_path,
             )
         if _recent_failure_title:
+            _close_bridge_duplicate_suppressed(
+                STATE_DIR, _bridge_cycle_owner_id, _cycle_id,
+            )
             print(
                 f'bridge: task "{_dup_check_title[:60]}" matches recent failure/rejection '
                 f'"{_recent_failure_title[:60]}" (within {FAILURE_SUPPRESS_HOURS}h); '
@@ -4969,6 +5608,9 @@ async def _main_impl_body():
         # so this branch is a pure ADDITION to the dedup gate, never a new
         # way to block a legitimately novel proposal.
         if _existence_match and not _is_verified_continuation:
+            _close_bridge_duplicate_suppressed(
+                STATE_DIR, _bridge_cycle_owner_id, _cycle_id,
+            )
             print(
                 f'bridge: task "{_dup_check_title[:60]}" is a semantic near-duplicate of '
                 f'existing {_existence_match} (existence index); skipping subagent spawn'
@@ -5172,6 +5814,21 @@ async def _main_impl_body():
         # #721: pre-cycle tag at main_sha_before, right after cycle-branch setup
         # succeeds — the pre half of the pre/post bracket (see _tag_cycle_pre).
         _tag_cycle_pre(_selfevo_repo, _cycle_id, main_sha_before)
+        from nanobot.runtime import phase_checkpoint as _phase_checkpoint
+        _bridge_checkpoint_enabled = bool(do_integration)
+        if _bridge_checkpoint_enabled:
+            try:
+                # Bind phase identity to this already-established retained ref,
+                # not to the integration base. Keep main_sha_before unchanged
+                # for later merge ancestry and integration evidence.
+                _post_execution_admitted_head = _begin_bridge_post_execution_checkpoint(
+                    STATE_DIR, _bridge_cycle_owner_id, cycle_id=_cycle_id,
+                    branch=cycle_branch, integration_base_sha=main_sha_before,
+                    repo_root=_selfevo_repo,
+                )
+            except _phase_checkpoint.CheckpointError as exc:
+                print(f'bridge: post-execution checkpoint held ({type(exc).__name__}); no executor spawned')
+                return {'status': 0}
 
         # D2 (ADR-035 Test Contract, #1942 B2): register the in-flight
         # attempt BEFORE the executor can be killed -- cycle-branch setup
@@ -5290,6 +5947,8 @@ async def _main_impl_body():
             # #939 Part E: suppress loop-irrelevant builtin skills.
             excluded_skill_names=_LOOP_EXCLUDED_SKILLS,
             telemetry_component="executor",
+            intent_state_root=STATE_DIR,
+            intent_owner_id=_bridge_cycle_owner_id,
             # ADR-035 keep-work (#1942 B2): commit checkpoints to the cycle
             # branch as the executor goes, so a kill loses minutes, not the
             # whole attempt.
@@ -5930,6 +6589,14 @@ async def _main_impl_body():
                 _tag_cycle_post(_selfevo_repo, _cycle_id, 'failed', main_sha_before)
                 return {'status': 0}
 
+            if _bridge_checkpoint_enabled and _executor_status == 'ok':
+                _bridge_cycle_phase_heads['post_execution'] = _complete_bridge_checkpoint_phase(
+                    STATE_DIR, _bridge_cycle_owner_id, cycle_id=_cycle_id,
+                    branch=cycle_branch, base_sha=main_sha_before,
+                    head_sha=_post_execution_admitted_head, phase='post_execution',
+                    repo_root=_selfevo_repo,
+                )
+
             # ── Closed-loop repair cycle (issue #526) ────────────────────────────
             # After the first commit, run smoke tests. If they fail, spawn a repair
             # subagent with the traceback injected, retrying up to the revision cap.
@@ -6357,6 +7024,22 @@ async def _main_impl_body():
                         },
                     )
 
+            if _bridge_checkpoint_enabled and _smoke_ran and _smoke_passed:
+                _smoke_head = _current_tip_sha(_selfevo_repo)
+                _begin_bridge_checkpoint_phase(
+                    STATE_DIR, _bridge_cycle_owner_id, cycle_id=_cycle_id,
+                    branch=cycle_branch, base_sha=main_sha_before,
+                    head_sha=_smoke_head, phase='smoke_gate',
+                    repo_root=_selfevo_repo,
+                )
+                _bridge_cycle_phase_heads['smoke_gate'] = _complete_bridge_checkpoint_phase(
+                    STATE_DIR, _bridge_cycle_owner_id, cycle_id=_cycle_id,
+                    branch=cycle_branch, base_sha=main_sha_before,
+                    head_sha=_smoke_head, phase='smoke_gate',
+                    repo_root=_selfevo_repo,
+                    smoke_gate_result={'passed': True, 'tested_head': _smoke_head},
+                )
+
             # ── #1456: in-flight prevented writes to fitness sidecars ───────────
             _prevented_attempts = list(getattr(mgr, "prevented_access_attempts", []))
             if "_repair_mgr" in locals():
@@ -6699,6 +7382,12 @@ async def _main_impl_body():
                             # switched line) — see _integrate_cycle_to_main's
                             # docstring for why this is the correct lease value.
                             if do_integration:
+                                _begin_bridge_checkpoint_phase(
+                                    STATE_DIR, _bridge_cycle_owner_id, cycle_id=_cycle_id,
+                                    branch=cycle_branch, base_sha=main_sha_before,
+                                    head_sha=_bridge_cycle_phase_heads['smoke_gate'],
+                                    phase='integration', repo_root=_selfevo_repo,
+                                )
                                 _integ = _integrate_cycle_to_main(
                                     _selfevo_repo, cycle_branch, main_sha_before,
                                     expected_origin_main=_origin_main_observed,
@@ -6719,6 +7408,18 @@ async def _main_impl_body():
                                             if _nums: cand_score = float(_nums[-1])
                                     except Exception: pass
                             if _integ['ok']:
+                                if _bridge_checkpoint_enabled:
+                                    _bridge_cycle_phase_heads['integration'] = _complete_bridge_checkpoint_phase(
+                                        STATE_DIR, _bridge_cycle_owner_id,
+                                        cycle_id=_cycle_id, branch=cycle_branch,
+                                        base_sha=main_sha_before,
+                                        head_sha=_bridge_cycle_phase_heads['smoke_gate'],
+                                        phase='integration', repo_root=_selfevo_repo,
+                                        integration_receipt={
+                                            key: _integ[key]
+                                            for key in ('ok', 'push_confirmed', 'main_sha_after')
+                                        },
+                                    )
                                 _integrated = True
                                 from nanobot.runtime.service_paths import is_delivered as _is_delivered
                                 _delivered = _is_delivered(True, files_changed)
@@ -7020,6 +7721,9 @@ async def _main_impl_body():
             'handled_disposition': _handled_disposition,
             'prompt_fit_rung': locals().get('_prompt_fit_rung'),
             'origin_main_observed': locals().get('_origin_main_observed', locals().get('main_sha_before', '')),
+            'bridge_checkpoint_enabled': locals().get('_bridge_checkpoint_enabled', False),
+            'bridge_cycle_owner_id': _bridge_cycle_owner_id,
+            'bridge_cycle_phase_heads': dict(_bridge_cycle_phase_heads),
         }
 
 
@@ -7172,6 +7876,9 @@ async def _main_impl_body():
     if _res.get('status') == 0:
         return 0
 
+    _bridge_checkpoint_enabled = bool(_res.get('bridge_checkpoint_enabled'))
+    _bridge_cycle_owner_id = _res.get('bridge_cycle_owner_id')
+    _bridge_cycle_phase_heads = dict(_res.get('bridge_cycle_phase_heads') or {})
     _selfevo_repo = STATE_DIR.parent / 'eeebot-self-evolving'
     cycle_branch = _res['cycle_branch']
     main_sha_before = _res['main_sha_before']
@@ -7483,6 +8190,13 @@ async def _main_impl_body():
         # merged against — _finish_pending_pushes reads this back to tell
         # "origin/main unchanged" (safe to redo) from "moved" (superseded).
         main_sha_before=(main_sha_before if _cycle_outcome == 'push_pending' else None),
+        checkpoint_owner_id=(
+            _bridge_cycle_owner_id if _cycle_outcome == 'push_pending' and _bridge_checkpoint_enabled else None
+        ),
+        checkpoint_mode=(
+            'checkpointed' if _bridge_checkpoint_enabled and _cycle_outcome == 'push_pending' else
+            'legacy' if _cycle_outcome == 'push_pending' else None
+        ),
         real_result=_real_result_ledger_inputs(_result_artifact),
         delivered=_delivered,
         delivery_state="known" if files_changed else "unknown",
@@ -7691,6 +8405,44 @@ async def _main_impl_body():
             append_event(STATE_DIR, _rec_evt)
         except Exception:
             pass
+
+    if _bridge_checkpoint_enabled:
+        try:
+            from nanobot.runtime import phase_checkpoint as _phase_checkpoint
+            _final_checkpoint = _phase_checkpoint.load_checkpoint(
+                STATE_DIR, owner_id=_bridge_cycle_owner_id,
+            )
+            if (
+                _final_checkpoint is not None
+                and _final_checkpoint.status == 'complete'
+                and _final_checkpoint.cycle_id == _cycle_id
+                and _bridge_cycle_phase_heads
+            ):
+                _close_bridge_phase_prefix(
+                    STATE_DIR, _bridge_cycle_owner_id, _cycle_id,
+                    _bridge_cycle_phase_heads,
+                )
+        except Exception as _checkpoint_close_exc:
+            print(f'bridge: selected phase prefix remains held ({type(_checkpoint_close_exc).__name__})')
+    elif _bridge_cycle_phase_heads:
+        try:
+            from nanobot.runtime import phase_checkpoint as _phase_checkpoint
+            _final_checkpoint = _phase_checkpoint.load_checkpoint(
+                STATE_DIR, owner_id=_bridge_cycle_owner_id,
+            )
+            if (
+                _final_checkpoint is not None
+                and _final_checkpoint.status == 'complete'
+                and _final_checkpoint.cycle_id == _cycle_id
+                and _final_checkpoint.phase in _bridge_cycle_phase_heads
+                and _bridge_cycle_phase_heads[_final_checkpoint.phase] == _final_checkpoint.head_sha
+            ):
+                _close_bridge_phase_prefix(
+                    STATE_DIR, _bridge_cycle_owner_id, _cycle_id,
+                    _bridge_cycle_phase_heads,
+                )
+        except Exception as _checkpoint_close_exc:
+            print(f'bridge: selected phase prefix remains held ({type(_checkpoint_close_exc).__name__})')
 
     if _rollback_reason == 'system_prompt_overflow':
         # #1300: same mechanism as #1280 below — the exit status carries the
